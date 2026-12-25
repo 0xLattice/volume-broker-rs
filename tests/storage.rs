@@ -444,3 +444,31 @@ fn the_log_shrinks_once_reads_let_it_restart() {
     (12..15).for_each(write);
     assert!(log() < 6 << 20, "{}", log());
 }
+#[test]
+fn storing_with_scopes_retains_and_releasing_scopes_drops_only_what_no_other_scope_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = DiskBroker::open(dir.path().join("db")).unwrap();
+    let a = volume("a", b"shared");
+    let c = volume("c", b"shared");
+    let scopes = BTreeMap::from([
+        ("one".to_owned(), roots(&[&a, &c])),
+        ("two".to_owned(), roots(&[&a])),
+        ("kept".to_owned(), roots(&[&c])),
+    ]);
+    b.store_retained(&[a.clone(), c.clone()], &scopes).unwrap();
+    assert_eq!(b.sweep().unwrap(), 0);
+    let released = ["one".into(), "two".into(), "absent".into()];
+    assert_eq!(b.release_scopes(&released).unwrap(), 1);
+    assert!(!b.has_volume(&a.root));
+    assert_eq!(b.fetch_volume(&c.root).unwrap().entries, c.entries);
+
+    // A scope naming content that is not there leaves nothing behind.
+    let new = volume("new", b"new");
+    let missing = BTreeMap::from([("three".to_owned(), roots(&[&new, &a]))]);
+    assert!(
+        b.store_retained(std::slice::from_ref(&new), &missing)
+            .is_err()
+    );
+    assert!(!b.has_volume(&new.root));
+    assert!(b.retained_roots("three").unwrap().is_empty());
+}

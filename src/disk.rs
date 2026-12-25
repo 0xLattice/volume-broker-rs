@@ -190,23 +190,68 @@ impl DiskBroker {
         validate_retention(scope, roots)?;
         let mut db = self.connection.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for root in roots {
-            if !complete(&tx, root)? {
-                return Err(Error::MissingRetainedRoot(root.clone()));
-            }
+        retain_in(&tx, scope, roots, replace)?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// Stores `volumes` and adds them to the scopes that name them, in one
+    /// commit: a commit waits for the disk.
+    pub fn store_retained(
+        &self,
+        volumes: &[SerializedVolume],
+        scopes: &BTreeMap<String, Roots>,
+    ) -> Result<(), Error> {
+        for (scope, roots) in scopes {
+            validate_retention(scope, roots)?;
         }
-        if replace {
-            tx.execute("DELETE FROM retained_roots WHERE scope=?1", [scope])?;
-        }
-        for root in roots {
-            tx.execute(
-                "INSERT OR IGNORE INTO retained_roots(scope,root) VALUES(?1,?2)",
-                params![scope, root],
-            )?;
+        let batch = validate_batch(volumes)?;
+        let mut db = self.connection.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        store_in(&tx, &batch)?;
+        for (scope, roots) in scopes {
+            retain_in(&tx, scope, roots, false)?;
         }
         tx.commit()?;
         Ok(())
     }
+    /// Releases every root of `scopes`, and the content nothing else retains,
+    /// in one commit.
+    pub fn release_scopes(&self, scopes: &[String]) -> Result<usize, Error> {
+        let mut db = self.connection.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0;
+        for scope in scopes {
+            loop {
+                let roots = tx
+                    .prepare_cached("SELECT root FROM retained_roots WHERE scope=?1 LIMIT 256")?
+                    .query_map([scope], |r| r.get(0))?
+                    .collect::<Result<Roots, _>>()?;
+                if roots.is_empty() {
+                    break;
+                }
+                removed += release_in(&tx, scope, &roots)?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+}
+fn retain_in(tx: &Connection, scope: &str, roots: &Roots, replace: bool) -> Result<(), Error> {
+    for root in roots {
+        if !complete(tx, root)? {
+            return Err(Error::MissingRetainedRoot(root.clone()));
+        }
+    }
+    if replace {
+        tx.execute("DELETE FROM retained_roots WHERE scope=?1", [scope])?;
+    }
+    for root in roots {
+        tx.execute(
+            "INSERT OR IGNORE INTO retained_roots(scope,root) VALUES(?1,?2)",
+            params![scope, root],
+        )?;
+    }
+    Ok(())
 }
 fn canonical_sql(sql: &str) -> String {
     let chars: Vec<_> = sql.trim().chars().collect();
@@ -330,63 +375,84 @@ impl VolumeBroker for DiskBroker {
         load_entries(&self.reader.lock().unwrap(), cids).unwrap_or_default()
     }
     fn store_volumes_local(&self, volumes: &[SerializedVolume]) -> Result<(), Error> {
-        let (memberships, content) = validate_batch(volumes)?;
-        if memberships.is_empty() {
+        let batch = validate_batch(volumes)?;
+        if batch.0.is_empty() {
             return Ok(());
         }
         let mut db = self.connection.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (root, expected) in &memberships {
-            let count: Option<i64> = tx
-                .query_row(
-                    "SELECT entry_count FROM volume_metadata WHERE root=?1",
-                    [root],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let existing = members(&tx, root)?;
-            if count.is_some_and(|n| n != expected.len() as i64 || existing != *expected)
-                || count.is_none() && !existing.is_empty()
-            {
-                return Err(Error::ConflictingVolume(root.clone()));
-            }
-        }
-        for (cid, data) in &content {
-            let old: Option<Vec<u8>> = tx
-                .query_row("SELECT data FROM cas_data WHERE cid=?1", [cid], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if old
-                .as_ref()
-                .is_some_and(|o| o != data && validate_entry(cid, o).is_ok())
-            {
-                return Err(Error::ConflictingContent(cid.clone()));
-            }
-        }
-        for (root, entries) in &memberships {
-            tx.execute(
-                "INSERT OR IGNORE INTO volume_metadata(root,entry_count) VALUES(?1,?2)",
-                params![root, entries.len() as i64],
-            )?;
-        }
-        for (cid, data) in &content {
-            tx.execute("INSERT INTO cas_data(cid,data) VALUES(?1,?2) ON CONFLICT(cid) DO UPDATE SET data=excluded.data WHERE cas_data.data != excluded.data",params![cid,data])?;
-        }
-        for (root, entries) in &memberships {
-            for cid in entries {
-                tx.execute(
-                    "INSERT OR IGNORE INTO volume_entries(root,cid) VALUES(?1,?2)",
-                    params![root, cid],
-                )?;
-            }
-            if !complete(&tx, root)? {
-                return Err(Error::ConflictingVolume(root.clone()));
-            }
-        }
+        store_in(&tx, &batch)?;
         tx.commit()?;
         Ok(())
     }
+}
+fn release_in(tx: &Connection, scope: &str, roots: &Roots) -> Result<usize, Error> {
+    for r in roots {
+        tx.execute(
+            "DELETE FROM retained_roots WHERE scope=?1 AND root=?2",
+            params![scope, r],
+        )?;
+    }
+    let mut removed = 0;
+    for r in roots {
+        let cids = members(tx, r)?;
+        if tx.execute("DELETE FROM volume_metadata WHERE root=?1 AND NOT EXISTS (SELECT 1 FROM retained_roots WHERE root=?1)",[r])?>0{removed+=1;for cid in cids{tx.execute("DELETE FROM cas_data WHERE cid=?1 AND NOT EXISTS (SELECT 1 FROM volume_entries WHERE cid=?1)",[cid])?;}}
+    }
+    Ok(removed)
+}
+fn store_in(
+    tx: &Connection,
+    (memberships, content): &(BTreeMap<String, Roots>, Entries),
+) -> Result<(), Error> {
+    for (root, expected) in memberships {
+        let count: Option<i64> = tx
+            .query_row(
+                "SELECT entry_count FROM volume_metadata WHERE root=?1",
+                [root],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let existing = members(tx, root)?;
+        if count.is_some_and(|n| n != expected.len() as i64 || existing != *expected)
+            || count.is_none() && !existing.is_empty()
+        {
+            return Err(Error::ConflictingVolume(root.clone()));
+        }
+    }
+    for (cid, data) in content {
+        let old: Option<Vec<u8>> = tx
+            .query_row("SELECT data FROM cas_data WHERE cid=?1", [cid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if old
+            .as_ref()
+            .is_some_and(|o| o != data && validate_entry(cid, o).is_ok())
+        {
+            return Err(Error::ConflictingContent(cid.clone()));
+        }
+    }
+    for (root, entries) in memberships {
+        tx.execute(
+            "INSERT OR IGNORE INTO volume_metadata(root,entry_count) VALUES(?1,?2)",
+            params![root, entries.len() as i64],
+        )?;
+    }
+    for (cid, data) in content {
+        tx.execute("INSERT INTO cas_data(cid,data) VALUES(?1,?2) ON CONFLICT(cid) DO UPDATE SET data=excluded.data WHERE cas_data.data != excluded.data",params![cid,data])?;
+    }
+    for (root, entries) in memberships {
+        for cid in entries {
+            tx.execute(
+                "INSERT OR IGNORE INTO volume_entries(root,cid) VALUES(?1,?2)",
+                params![root, cid],
+            )?;
+        }
+        if !complete(tx, root)? {
+            return Err(Error::ConflictingVolume(root.clone()));
+        }
+    }
+    Ok(())
 }
 impl RetainedRootBroker for DiskBroker {
     fn advance_retained_roots(&self, scope: &str, roots: &Roots) -> Result<(), Error> {
@@ -420,17 +486,7 @@ impl RetainedRootBroker for DiskBroker {
         validate_retention(scope, roots)?;
         let mut db = self.connection.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for r in roots {
-            tx.execute(
-                "DELETE FROM retained_roots WHERE scope=?1 AND root=?2",
-                params![scope, r],
-            )?;
-        }
-        let mut removed = 0;
-        for r in roots {
-            let cids = members(&tx, r)?;
-            if tx.execute("DELETE FROM volume_metadata WHERE root=?1 AND NOT EXISTS (SELECT 1 FROM retained_roots WHERE root=?1)",[r])?>0{removed+=1;for cid in cids{tx.execute("DELETE FROM cas_data WHERE cid=?1 AND NOT EXISTS (SELECT 1 FROM volume_entries WHERE cid=?1)",[cid])?;}}
-        }
+        let removed = release_in(&tx, scope, roots)?;
         tx.commit()?;
         Ok(removed)
     }
