@@ -422,3 +422,25 @@ fn wal_snapshot_survives_release_and_excludes_later_writes() {
     // With leases released the WAL can be fully checkpointed again.
     broker.checkpoint().unwrap();
 }
+#[test]
+fn the_log_shrinks_once_reads_let_it_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("volumes.db");
+    let broker = DiskBroker::open(&path).unwrap();
+    let log = || {
+        std::fs::metadata(dir.path().join("volumes.db-wal"))
+            .unwrap()
+            .len()
+    };
+    let write = |n: u32| {
+        let v = volume(&n.to_string(), &vec![n as u8; 1 << 20]);
+        broker.store_volumes_local(&[v]).unwrap();
+    };
+    let read = broker.read_snapshot().unwrap();
+    (0..12).for_each(write);
+    let grown = log();
+    assert!(grown > 12 << 20, "{grown}");
+    drop(read);
+    (12..15).for_each(write);
+    assert!(log() < 6 << 20, "{}", log());
+}

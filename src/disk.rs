@@ -40,6 +40,18 @@ const SCHEMA: [(&str, &str, &str); 7] = [
         "CREATE INDEX idx_retained_roots_root ON retained_roots(root)",
     ),
 ];
+/// When a write-ahead log restarts, its file is cut back to one automatic
+/// checkpoint's worth. Overlapping reads keep a log from restarting, and
+/// without this its file keeps the largest size it ever had.
+pub fn limit_log(db: &Connection) -> Result<(), rusqlite::Error> {
+    let frames: i64 = db.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+    let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    db.query_row(
+        &format!("PRAGMA journal_size_limit={}", frames * page),
+        [],
+        |_| Ok(()),
+    )
+}
 /// SQLite schema v2 is interoperable with the pinned Swift VolumeBroker.
 /// Writes are serialized; a separate read-only WAL connection serves committed snapshots.
 /// Transactions and WAL FULL provide atomic durability.
@@ -96,6 +108,7 @@ impl DiskBroker {
         }
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE; COMMIT;")?;
+        limit_log(&db)?;
         let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         reader.busy_timeout(Duration::from_secs(5))?;
         reader.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-16384;")?;
