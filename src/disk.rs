@@ -63,7 +63,7 @@ pub fn limit_log(db: &Connection) -> Result<(), rusqlite::Error> {
 /// SQLite schema v2 is interoperable with the pinned Swift VolumeBroker.
 /// Writes are serialized; a separate read-only WAL connection serves committed snapshots.
 /// Every write is one transaction, on the disk when it returns, but for
-/// leases (`store_leased`, `release_leases`).
+/// leases (`store_leased`, `release_leases`) and `store_unsettled`.
 pub struct DiskBroker {
     near: Option<Arc<dyn VolumeBroker>>,
     far: Option<Arc<dyn VolumeBroker>>,
@@ -260,6 +260,22 @@ impl DiskBroker {
         leases: &BTreeMap<String, Roots>,
     ) -> Result<(), Error> {
         self.store_in_scopes(Wait::Order, volumes, leases)
+    }
+    /// The same for scopes that outlive the process, when more follows before
+    /// anything relies on it: `settle` then waits for all of it at once.
+    pub fn store_unsettled(
+        &self,
+        volumes: &[SerializedVolume],
+        scopes: &BTreeMap<String, Roots>,
+    ) -> Result<(), Error> {
+        self.store_in_scopes(Wait::Order, volumes, scopes)
+    }
+    /// Waits until every write before it is on the disk.
+    pub fn settle(&self) -> Result<(), Error> {
+        // Only a commit that writes a page waits, and it waits for the whole log.
+        self.commit(Wait::Disk, |tx| {
+            Ok(tx.execute_batch("PRAGMA user_version=2")?)
+        })
     }
     fn store_in_scopes(
         &self,
