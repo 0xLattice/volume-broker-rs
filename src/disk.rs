@@ -47,7 +47,9 @@ const SCHEMA: [(&str, &str, &str); 7] = [
         "CREATE INDEX idx_retained_roots_root ON retained_roots(root)",
     ),
 ];
-const CHECKPOINT_FRAMES: i32 = 1000;
+/// Leases come and go in the same pages, which are copied from the log once a
+/// checkpoint: at SQLite's own 1,000 pages they are written more often.
+const CHECKPOINT_FRAMES: i32 = 10_000;
 /// When a write-ahead log restarts, its file is cut back to one automatic
 /// checkpoint's worth. Overlapping reads keep a log from restarting, and
 /// without this its file keeps the largest size it ever had.
@@ -118,8 +120,13 @@ impl DiskBroker {
         }
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE; COMMIT;")?;
+        db.query_row(
+            &format!("PRAGMA wal_autocheckpoint={CHECKPOINT_FRAMES}"),
+            [],
+            |_| Ok(()),
+        )?;
         limit_log(&db)?;
-        // SQLite's own checkpoints, at its own interval, but for one thing: it
+        // SQLite's own checkpoints, but for one thing: it
         // says nothing of a disk that refuses one.
         db.wal_hook(Some(|wal, frames| {
             if frames < CHECKPOINT_FRAMES {
@@ -294,6 +301,19 @@ impl DiskBroker {
             }
             Ok(())
         })
+    }
+    /// Those of `roots` that `scope` does not retain.
+    pub fn not_retained(&self, scope: &str, roots: &Roots) -> Result<Roots, Error> {
+        let db = self.reader.lock().unwrap();
+        let mut held =
+            db.prepare_cached("SELECT 1 FROM retained_roots WHERE scope=?1 AND root=?2")?;
+        let mut missing = Roots::new();
+        for root in roots {
+            if !held.exists([scope, root])? {
+                missing.insert(root.clone());
+            }
+        }
+        Ok(missing)
     }
     /// Releases every root of `leases`, and the content nothing else retains,
     /// in one commit that does not wait for the disk.

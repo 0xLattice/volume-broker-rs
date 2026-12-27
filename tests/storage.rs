@@ -437,12 +437,12 @@ fn the_log_shrinks_once_reads_let_it_restart() {
         broker.store_volumes_local(&[v]).unwrap();
     };
     let read = broker.read_snapshot().unwrap();
-    (0..12).for_each(write);
+    (0..60).for_each(write);
     let grown = log();
-    assert!(grown > 12 << 20, "{grown}");
+    assert!(grown > 60 << 20, "{grown}");
     drop(read);
-    (12..15).for_each(write);
-    assert!(log() < 6 << 20, "{}", log());
+    (60..63).for_each(write);
+    assert!(log() < 42 << 20, "{}", log());
 }
 #[test]
 fn storing_with_scopes_retains_and_releasing_scopes_drops_only_what_no_other_scope_holds() {
