@@ -1,7 +1,14 @@
 use super::*;
 use lattice_cashew::validate_entry;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 const COMPLETE: &str = "vm.entry_count = (SELECT COUNT(*) FROM volume_entries manifest_members WHERE manifest_members.root = vm.root) AND EXISTS (SELECT 1 FROM volume_entries root_member WHERE root_member.root = vm.root AND root_member.cid = vm.root)";
 const SCHEMA: [(&str, &str, &str); 7] = [
     (
@@ -40,6 +47,7 @@ const SCHEMA: [(&str, &str, &str); 7] = [
         "CREATE INDEX idx_retained_roots_root ON retained_roots(root)",
     ),
 ];
+const CHECKPOINT_FRAMES: i32 = 1000;
 /// When a write-ahead log restarts, its file is cut back to one automatic
 /// checkpoint's worth. Overlapping reads keep a log from restarting, and
 /// without this its file keeps the largest size it ever had.
@@ -61,6 +69,7 @@ pub struct DiskBroker {
     far: Option<Arc<dyn VolumeBroker>>,
     connection: Mutex<Connection>,
     reader: Mutex<Connection>,
+    refused: AtomicBool,
 }
 impl DiskBroker {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -110,6 +119,19 @@ impl DiskBroker {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE; COMMIT;")?;
         limit_log(&db)?;
+        // SQLite's own checkpoints, at its own interval, but for one thing: it
+        // says nothing of a disk that refuses one.
+        db.wal_hook(Some(|wal, frames| {
+            if frames < CHECKPOINT_FRAMES {
+                return Ok(());
+            }
+            match wal.checkpoint() {
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    Ok(())
+                }
+                done => done,
+            }
+        }));
         let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         reader.busy_timeout(Duration::from_secs(5))?;
         reader.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-16384;")?;
@@ -118,6 +140,7 @@ impl DiskBroker {
             far,
             connection: Mutex::new(db),
             reader: Mutex::new(reader),
+            refused: AtomicBool::new(false),
         })
     }
     /// A stable local content view. BEGIN alone is deferred; the first SELECT
@@ -187,22 +210,32 @@ impl DiskBroker {
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         Ok(())
     }
-    /// One transaction. `Disk` waits until it, and every commit before it, is
-    /// on the disk; `Order` does not, and a power loss may take the latest of
-    /// those, each whole.
+    /// One transaction. `Order` does not wait for the disk: a power loss may
+    /// take the latest of those, each whole. `Disk` waits until what it wrote,
+    /// and every commit before it, is there. A transaction that changes
+    /// nothing waits for nothing, so content a lease stored is safe once a
+    /// lasting scope has taken it over, not once it is stored again.
+    ///
+    /// After a commit the disk refused, what it holds of the ones before is
+    /// not known, and a later sync that succeeds does not tell: no write is
+    /// taken until the store is opened again.
     fn commit<T>(
         &self,
         wait: Wait,
         write: impl FnOnce(&Connection) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let mut db = self.connection.lock().unwrap();
+        if self.refused.load(Ordering::Relaxed) {
+            return Err(Error::InconsistentState("the disk refused a write"));
+        }
         db.execute_batch(match wait {
             Wait::Disk => "PRAGMA synchronous=FULL",
             Wait::Order => "PRAGMA synchronous=NORMAL",
         })?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = write(&tx)?;
-        tx.commit()?;
+        tx.commit()
+            .inspect_err(|_| self.refused.store(true, Ordering::Relaxed))?;
         Ok(value)
     }
     fn retain(&self, scope: &str, roots: &Roots, replace: bool) -> Result<(), Error> {
