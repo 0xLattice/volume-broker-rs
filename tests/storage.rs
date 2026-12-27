@@ -472,3 +472,24 @@ fn storing_with_scopes_retains_and_releasing_scopes_drops_only_what_no_other_sco
     assert!(!b.has_volume(&new.root));
     assert!(b.retained_roots("three").unwrap().is_empty());
 }
+#[test]
+fn content_written_before_it_is_settled_is_retained_and_survives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    let (a, b) = (volume("a", b"one"), volume("b", b"two"));
+    let broker = DiskBroker::open(&path).unwrap();
+    for v in [&a, &b] {
+        let scopes = BTreeMap::from([("kept".to_owned(), Roots::from([v.root.clone()]))]);
+        broker
+            .store_unsettled(std::slice::from_ref(v), &scopes)
+            .unwrap();
+    }
+    broker.settle().unwrap();
+    drop(broker);
+    let broker = DiskBroker::open(&path).unwrap();
+    assert_eq!(
+        broker.retained_roots("kept").unwrap(),
+        Roots::from([a.root.clone(), b.root.clone()])
+    );
+    assert!(broker.has_volume(&a.root) && broker.has_volume(&b.root));
+}
