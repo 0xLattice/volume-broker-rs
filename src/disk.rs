@@ -54,7 +54,8 @@ pub fn limit_log(db: &Connection) -> Result<(), rusqlite::Error> {
 }
 /// SQLite schema v2 is interoperable with the pinned Swift VolumeBroker.
 /// Writes are serialized; a separate read-only WAL connection serves committed snapshots.
-/// Transactions and WAL FULL provide atomic durability.
+/// Every write is one transaction, on the disk when it returns, but for
+/// leases (`store_leased`, `release_leases`).
 pub struct DiskBroker {
     near: Option<Arc<dyn VolumeBroker>>,
     far: Option<Arc<dyn VolumeBroker>>,
@@ -186,18 +187,50 @@ impl DiskBroker {
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         Ok(())
     }
+    /// One transaction. `Disk` waits until it, and every commit before it, is
+    /// on the disk; `Order` does not, and a power loss may take the latest of
+    /// those, each whole.
+    fn commit<T>(
+        &self,
+        wait: Wait,
+        write: impl FnOnce(&Connection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut db = self.connection.lock().unwrap();
+        db.execute_batch(match wait {
+            Wait::Disk => "PRAGMA synchronous=FULL",
+            Wait::Order => "PRAGMA synchronous=NORMAL",
+        })?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = write(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
     fn retain(&self, scope: &str, roots: &Roots, replace: bool) -> Result<(), Error> {
         validate_retention(scope, roots)?;
-        let mut db = self.connection.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        retain_in(&tx, scope, roots, replace)?;
-        tx.commit()?;
-        Ok(())
+        self.commit(Wait::Disk, |tx| retain_in(tx, scope, roots, replace))
     }
-    /// Stores `volumes` and adds them to the scopes that name them, in one
+    /// Stores `volumes` and adds roots to the scopes that name them, in one
     /// commit: a commit waits for the disk.
     pub fn store_retained(
         &self,
+        volumes: &[SerializedVolume],
+        scopes: &BTreeMap<String, Roots>,
+    ) -> Result<(), Error> {
+        self.store_in_scopes(Wait::Disk, volumes, scopes)
+    }
+    /// The same for scopes a start throws away: it does not wait for the disk.
+    /// A scope that outlives the process takes the content over with a write
+    /// of its own, which waits for both.
+    pub fn store_leased(
+        &self,
+        volumes: &[SerializedVolume],
+        leases: &BTreeMap<String, Roots>,
+    ) -> Result<(), Error> {
+        self.store_in_scopes(Wait::Order, volumes, leases)
+    }
+    fn store_in_scopes(
+        &self,
+        wait: Wait,
         volumes: &[SerializedVolume],
         scopes: &BTreeMap<String, Roots>,
     ) -> Result<(), Error> {
@@ -205,36 +238,39 @@ impl DiskBroker {
             validate_retention(scope, roots)?;
         }
         let batch = validate_batch(volumes)?;
-        let mut db = self.connection.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        store_in(&tx, &batch)?;
-        for (scope, roots) in scopes {
-            retain_in(&tx, scope, roots, false)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-    /// Releases every root of `scopes`, and the content nothing else retains,
-    /// in one commit.
-    pub fn release_scopes(&self, scopes: &[String]) -> Result<usize, Error> {
-        let mut db = self.connection.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut removed = 0;
-        for scope in scopes {
-            loop {
-                let roots = tx
-                    .prepare_cached("SELECT root FROM retained_roots WHERE scope=?1 LIMIT 256")?
-                    .query_map([scope], |r| r.get(0))?
-                    .collect::<Result<Roots, _>>()?;
-                if roots.is_empty() {
-                    break;
-                }
-                removed += release_in(&tx, scope, &roots)?;
+        self.commit(wait, |tx| {
+            store_in(tx, &batch)?;
+            for (scope, roots) in scopes {
+                retain_in(tx, scope, roots, false)?;
             }
-        }
-        tx.commit()?;
-        Ok(removed)
+            Ok(())
+        })
     }
+    /// Releases every root of `leases`, and the content nothing else retains,
+    /// in one commit that does not wait for the disk.
+    pub fn release_leases(&self, leases: &[String]) -> Result<usize, Error> {
+        self.commit(Wait::Order, |tx| {
+            let mut removed = 0;
+            for scope in leases {
+                loop {
+                    let roots = tx
+                        .prepare_cached("SELECT root FROM retained_roots WHERE scope=?1 LIMIT 256")?
+                        .query_map([scope], |r| r.get(0))?
+                        .collect::<Result<Roots, _>>()?;
+                    if roots.is_empty() {
+                        break;
+                    }
+                    removed += release_in(tx, scope, &roots)?;
+                }
+            }
+            Ok(removed)
+        })
+    }
+}
+/// What a commit waits for.
+enum Wait {
+    Disk,
+    Order,
 }
 fn retain_in(tx: &Connection, scope: &str, roots: &Roots, replace: bool) -> Result<(), Error> {
     for root in roots {
@@ -379,11 +415,7 @@ impl VolumeBroker for DiskBroker {
         if batch.0.is_empty() {
             return Ok(());
         }
-        let mut db = self.connection.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        store_in(&tx, &batch)?;
-        tx.commit()?;
-        Ok(())
+        self.commit(Wait::Disk, |tx| store_in(tx, &batch))
     }
 }
 fn release_in(tx: &Connection, scope: &str, roots: &Roots) -> Result<usize, Error> {
@@ -484,22 +516,17 @@ impl RetainedRootBroker for DiskBroker {
     }
     fn release_retained_roots(&self, scope: &str, roots: &Roots) -> Result<usize, Error> {
         validate_retention(scope, roots)?;
-        let mut db = self.connection.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = release_in(&tx, scope, roots)?;
-        tx.commit()?;
-        Ok(removed)
+        self.commit(Wait::Disk, |tx| release_in(tx, scope, roots))
     }
     fn sweep(&self) -> Result<usize, Error> {
-        let mut db = self.connection.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let removed = tx.execute(
-            "DELETE FROM volume_metadata WHERE root NOT IN (SELECT root FROM retained_roots)",
-            [],
-        )?;
-        tx.execute("DELETE FROM cas_data WHERE NOT EXISTS (SELECT 1 FROM volume_entries ve WHERE ve.cid=cas_data.cid)",[])?;
-        tx.commit()?;
-        Ok(removed)
+        self.commit(Wait::Disk, |tx| {
+            let removed = tx.execute(
+                "DELETE FROM volume_metadata WHERE root NOT IN (SELECT root FROM retained_roots)",
+                [],
+            )?;
+            tx.execute("DELETE FROM cas_data WHERE NOT EXISTS (SELECT 1 FROM volume_entries ve WHERE ve.cid=cas_data.cid)",[])?;
+            Ok(removed)
+        })
     }
 }
 

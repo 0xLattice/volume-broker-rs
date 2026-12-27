@@ -458,7 +458,7 @@ fn storing_with_scopes_retains_and_releasing_scopes_drops_only_what_no_other_sco
     b.store_retained(&[a.clone(), c.clone()], &scopes).unwrap();
     assert_eq!(b.sweep().unwrap(), 0);
     let released = ["one".into(), "two".into(), "absent".into()];
-    assert_eq!(b.release_scopes(&released).unwrap(), 1);
+    assert_eq!(b.release_leases(&released).unwrap(), 1);
     assert!(!b.has_volume(&a.root));
     assert_eq!(b.fetch_volume(&c.root).unwrap().entries, c.entries);
 
