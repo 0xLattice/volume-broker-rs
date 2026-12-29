@@ -126,6 +126,7 @@ impl DiskBroker {
             |_| Ok(()),
         )?;
         limit_log(&db)?;
+        db.set_prepared_statement_cache_capacity(64);
         // SQLite's own checkpoints, but for one thing: it
         // says nothing of a disk that refuses one.
         db.wal_hook(Some(|wal, frames| {
@@ -348,13 +349,12 @@ fn retain_in(tx: &Connection, scope: &str, roots: &Roots, replace: bool) -> Resu
         }
     }
     if replace {
-        tx.execute("DELETE FROM retained_roots WHERE scope=?1", [scope])?;
+        tx.prepare_cached("DELETE FROM retained_roots WHERE scope=?1")?
+            .execute([scope])?;
     }
     for root in roots {
-        tx.execute(
-            "INSERT OR IGNORE INTO retained_roots(scope,root) VALUES(?1,?2)",
-            params![scope, root],
-        )?;
+        tx.prepare_cached("INSERT OR IGNORE INTO retained_roots(scope,root) VALUES(?1,?2)")?
+            .execute(params![scope, root])?;
     }
     Ok(())
 }
@@ -434,17 +434,16 @@ fn validate_schema(db: &Connection) -> Result<(), Error> {
 }
 fn complete(db: &Connection, root: &str) -> Result<bool, Error> {
     Ok(db
-        .query_row(
-            &format!("SELECT 1 FROM volume_metadata vm WHERE vm.root=?1 AND {COMPLETE}"),
-            [root],
-            |r| r.get::<_, i64>(0),
-        )
+        .prepare_cached(&format!(
+            "SELECT 1 FROM volume_metadata vm WHERE vm.root=?1 AND {COMPLETE}"
+        ))?
+        .query_row([root], |r| r.get::<_, i64>(0))
         .optional()?
         .is_some())
 }
 fn members(db: &Connection, root: &str) -> Result<Roots, Error> {
     Ok(db
-        .prepare("SELECT cid FROM volume_entries WHERE root=?1")?
+        .prepare_cached("SELECT cid FROM volume_entries WHERE root=?1")?
         .query_map([root], |r| r.get(0))?
         .collect::<Result<Roots, _>>()?)
 }
@@ -453,7 +452,7 @@ fn load_volume(db: &Connection, root: &str) -> Result<Option<SerializedVolume>, 
         "SELECT ve.cid,cd.data FROM volume_metadata vm JOIN volume_entries ve ON ve.root=vm.root JOIN cas_data cd ON cd.cid=ve.cid WHERE vm.root=?1 AND {COMPLETE}"
     );
     let entries: Entries = db
-        .prepare(&sql)?
+        .prepare_cached(&sql)?
         .query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     if entries.is_empty() || entries.iter().any(|(c, d)| validate_entry(c, d).is_err()) {
@@ -489,15 +488,13 @@ impl VolumeBroker for DiskBroker {
 }
 fn release_in(tx: &Connection, scope: &str, roots: &Roots) -> Result<usize, Error> {
     for r in roots {
-        tx.execute(
-            "DELETE FROM retained_roots WHERE scope=?1 AND root=?2",
-            params![scope, r],
-        )?;
+        tx.prepare_cached("DELETE FROM retained_roots WHERE scope=?1 AND root=?2")?
+            .execute(params![scope, r])?;
     }
     let mut removed = 0;
     for r in roots {
         let cids = members(tx, r)?;
-        if tx.execute("DELETE FROM volume_metadata WHERE root=?1 AND NOT EXISTS (SELECT 1 FROM retained_roots WHERE root=?1)",[r])?>0{removed+=1;for cid in cids{tx.execute("DELETE FROM cas_data WHERE cid=?1 AND NOT EXISTS (SELECT 1 FROM volume_entries WHERE cid=?1)",[cid])?;}}
+        if tx.prepare_cached("DELETE FROM volume_metadata WHERE root=?1 AND NOT EXISTS (SELECT 1 FROM retained_roots WHERE root=?1)")?.execute([r])?>0{removed+=1;for cid in cids{tx.prepare_cached("DELETE FROM cas_data WHERE cid=?1 AND NOT EXISTS (SELECT 1 FROM volume_entries WHERE cid=?1)")?.execute([cid])?;}}
     }
     Ok(removed)
 }
@@ -507,11 +504,8 @@ fn store_in(
 ) -> Result<(), Error> {
     for (root, expected) in memberships {
         let count: Option<i64> = tx
-            .query_row(
-                "SELECT entry_count FROM volume_metadata WHERE root=?1",
-                [root],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT entry_count FROM volume_metadata WHERE root=?1")?
+            .query_row([root], |r| r.get(0))
             .optional()?;
         let existing = members(tx, root)?;
         if count.is_some_and(|n| n != expected.len() as i64 || existing != *expected)
@@ -522,9 +516,8 @@ fn store_in(
     }
     for (cid, data) in content {
         let old: Option<Vec<u8>> = tx
-            .query_row("SELECT data FROM cas_data WHERE cid=?1", [cid], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT data FROM cas_data WHERE cid=?1")?
+            .query_row([cid], |r| r.get(0))
             .optional()?;
         if old
             .as_ref()
@@ -534,20 +527,16 @@ fn store_in(
         }
     }
     for (root, entries) in memberships {
-        tx.execute(
-            "INSERT OR IGNORE INTO volume_metadata(root,entry_count) VALUES(?1,?2)",
-            params![root, entries.len() as i64],
-        )?;
+        tx.prepare_cached("INSERT OR IGNORE INTO volume_metadata(root,entry_count) VALUES(?1,?2)")?
+            .execute(params![root, entries.len() as i64])?;
     }
     for (cid, data) in content {
-        tx.execute("INSERT INTO cas_data(cid,data) VALUES(?1,?2) ON CONFLICT(cid) DO UPDATE SET data=excluded.data WHERE cas_data.data != excluded.data",params![cid,data])?;
+        tx.prepare_cached("INSERT INTO cas_data(cid,data) VALUES(?1,?2) ON CONFLICT(cid) DO UPDATE SET data=excluded.data WHERE cas_data.data != excluded.data")?.execute(params![cid,data])?;
     }
     for (root, entries) in memberships {
         for cid in entries {
-            tx.execute(
-                "INSERT OR IGNORE INTO volume_entries(root,cid) VALUES(?1,?2)",
-                params![root, cid],
-            )?;
+            tx.prepare_cached("INSERT OR IGNORE INTO volume_entries(root,cid) VALUES(?1,?2)")?
+                .execute(params![root, cid])?;
         }
         if !complete(tx, root)? {
             return Err(Error::ConflictingVolume(root.clone()));
@@ -568,7 +557,7 @@ impl RetainedRootBroker for DiskBroker {
         }
         let db = self.reader.lock().unwrap();
         Ok(db
-            .prepare("SELECT root FROM retained_roots WHERE scope=?1 ORDER BY root")?
+            .prepare_cached("SELECT root FROM retained_roots WHERE scope=?1 ORDER BY root")?
             .query_map([scope], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
     }
@@ -579,7 +568,7 @@ impl RetainedRootBroker for DiskBroker {
         let db = self.reader.lock().unwrap();
         let sql = "WITH RECURSIVE found(scope) AS (SELECT min(scope) FROM retained_roots WHERE scope >= ?1 UNION ALL SELECT (SELECT min(scope) FROM retained_roots WHERE scope > found.scope) FROM found WHERE scope IS NOT NULL AND substr(CAST(scope AS BLOB),1,length(CAST(?1 AS BLOB)))=CAST(?1 AS BLOB)) SELECT scope FROM found WHERE scope IS NOT NULL AND substr(CAST(scope AS BLOB),1,length(CAST(?1 AS BLOB)))=CAST(?1 AS BLOB)";
         Ok(db
-            .prepare(sql)?
+            .prepare_cached(sql)?
             .query_map([prefix], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
     }
@@ -589,11 +578,8 @@ impl RetainedRootBroker for DiskBroker {
     }
     fn sweep(&self) -> Result<usize, Error> {
         self.commit(Wait::Disk, |tx| {
-            let removed = tx.execute(
-                "DELETE FROM volume_metadata WHERE root NOT IN (SELECT root FROM retained_roots)",
-                [],
-            )?;
-            tx.execute("DELETE FROM cas_data WHERE NOT EXISTS (SELECT 1 FROM volume_entries ve WHERE ve.cid=cas_data.cid)",[])?;
+            let removed = tx.prepare_cached("DELETE FROM volume_metadata WHERE root NOT IN (SELECT root FROM retained_roots)")?.execute([])?;
+            tx.prepare_cached("DELETE FROM cas_data WHERE NOT EXISTS (SELECT 1 FROM volume_entries ve WHERE ve.cid=cas_data.cid)")?.execute([])?;
             Ok(removed)
         })
     }
@@ -607,7 +593,7 @@ fn load_entries(db: &Connection, cids: &Roots) -> Result<Entries, Error> {
         let sql = format!(
             "SELECT cd.cid,cd.data FROM cas_data cd WHERE cd.cid IN ({placeholders}) AND EXISTS (SELECT 1 FROM volume_entries owner JOIN volume_metadata vm ON vm.root=owner.root WHERE owner.cid=cd.cid AND {COMPLETE})"
         );
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
@@ -636,7 +622,7 @@ impl DiskReadSnapshot {
         let sql = format!(
             "SELECT vm.root FROM volume_entries owner JOIN volume_metadata vm ON vm.root=owner.root WHERE owner.cid=?1 AND {COMPLETE} ORDER BY vm.root"
         );
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         let mut rows = stmt.query([cid])?;
         while let Some(row) = rows.next()? {
             let root: String = row.get(0)?;
